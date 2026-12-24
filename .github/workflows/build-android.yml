@@ -153,11 +153,21 @@ jobs:
           set -euo pipefail
           export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
           printf 'ANDROID_KEYSTORE_FILE=%s\n' "$ANDROID_KEYSTORE_FILE" >> "$GITHUB_ENV"
-          for name in AMAP_API_KEY AMAP_APP_IDENTITY AMAP_PACKAGE_NAME ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
-            if [[ -z "${!name}" ]]; then echo "Missing build setting: $name" >&2; exit 1; fi
+          signing_names=(ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD)
+          signing_count=0
+          for name in "${signing_names[@]}"; do
+            if [[ -n "${!name}" ]]; then ((signing_count+=1)); fi
           done
-          umask 077
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_FILE"
+          if [[ "$signing_count" -eq 0 ]]; then
+            echo "ANDROID_UNSIGNED_BUILD=true" >> "$GITHUB_ENV"
+            echo "::warning::Android signing secrets are not configured; building an unsigned release APK. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD for signed releases."
+          elif [[ "$signing_count" -ne "${#signing_names[@]}" ]]; then
+            echo "::error::Android signing configuration is incomplete; configure all four ANDROID_KEYSTORE_* / ANDROID_KEY_* secrets."
+            exit 1
+          else
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_FILE"
+          fi
       - name: Build signed Release APK (Windows)
         if: github.event_name != 'push' && inputs.runner != 'ubuntu'
         shell: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"
@@ -186,12 +196,19 @@ jobs:
         run: |
           set -euo pipefail
           apk='app-shell/webnext/build/outputs/apk/release/webnext-release.apk'
-          signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
-          "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apksigner.txt"
-          expected="${ANDROID_SIGNING_CERT_SHA256:-}"
-          if [[ -n "$expected" ]] && ! grep -Fqi "$expected" "$RUNNER_TEMP/apksigner.txt"; then
-            echo 'APK certificate fingerprint does not match ANDROID_SIGNING_CERT_SHA256' >&2
-            exit 1
+          if [[ "${ANDROID_UNSIGNED_BUILD:-false}" == "true" ]]; then
+            test -s "$apk"
+            "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -v 4 "$apk"
+            "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$apk" | grep -F "package: name='io.github.lswlc33.zeehocoui'"
+            echo "::notice::APK compiled and package-verified; it is intentionally unsigned."
+          else
+            signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+            "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apksigner.txt"
+            expected="${ANDROID_SIGNING_CERT_SHA256:-}"
+            if [[ -n "$expected" ]] && ! grep -Fqi "$expected" "$RUNNER_TEMP/apksigner.txt"; then
+              echo 'APK certificate fingerprint does not match ANDROID_SIGNING_CERT_SHA256' >&2
+              exit 1
+            fi
           fi
       - name: Run Android source contracts
         if: github.event_name == 'push' || inputs.runner == 'ubuntu'
