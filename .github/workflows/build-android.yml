@@ -235,8 +235,16 @@ jobs:
           path: |
             app-shell/webnext/build/outputs/apk/release/webnext-release.apk
             app-shell/webnext/build/outputs/apk/debug/webnext-debug.apk
+      - name: Upload unsigned prerelease APK (no signing secrets configured)
+        if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.acceptance_artifacts) && env.ANDROID_UNSIGNED_BUILD == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ZeehoDashboard-Android-unsigned-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: app-shell/webnext/build/outputs/apk/release/webnext-release.apk
       - name: Create prerelease or release and upload APK
-        if: github.event_name != 'workflow_dispatch' || !inputs.acceptance_artifacts
+        if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.acceptance_artifacts) && env.ANDROID_UNSIGNED_BUILD != 'true' }}
         uses: actions/github-script@v8
         with:
           script: |
