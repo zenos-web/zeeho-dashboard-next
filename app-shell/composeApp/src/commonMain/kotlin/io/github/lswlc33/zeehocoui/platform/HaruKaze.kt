@@ -36,7 +36,8 @@ private fun JsonObject.app(): MeterApp {
 // Read the same first manifest as hk-install, without extracting anything to disk.
 internal fun meterAppPackage(bytes: ByteArray): MeterApp {
     require(bytes.size in 1..HKP_LIMIT)
-    GzipSource(Buffer().write(bytes)).buffer().use { tar ->
+    val tar = GzipSource(Buffer().write(bytes)).buffer()
+    try {
         var total = 0L
         var app: MeterApp? = null
         val paths = mutableSetOf<String>()
@@ -69,6 +70,8 @@ internal fun meterAppPackage(bytes: ByteArray): MeterApp {
             } else tar.skip(size)
             tar.skip((512 - size % 512) % 512)
         }
+    } finally {
+        tar.close()
     }
     error("HKP")
 }
