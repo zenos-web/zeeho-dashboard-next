@@ -674,11 +674,14 @@ private class IosDeviceHostSession(
     }
 
     private suspend fun handleMeterScan(): DeviceHostResult {
-        appendMeterLog("[iOS LAN/P2P] Scanning instrument endpoints (192.168.0.1 / 192.168.49.1)...")
+        appendMeterLog("[iOS LAN/P2P] Scanning instrument endpoints (192.168.0.1 / 192.168.49.1 / 192.168.1.1)...")
         updateMeterState(scanning = true, error = "")
-        val endpoints = IosMeterNetworkClient.discoverMeters()
+        val endpoints = IosMeterNetworkClient.discoverMeters { detail ->
+            appendMeterLog("[iOS LAN/P2P] $detail")
+        }
         discoveredMeters = endpoints
-        appendMeterLog("[iOS LAN/P2P] Found " + endpoints.size + " reachable instrument(s).")
+        appendMeterLog("[iOS LAN/P2P] Found " + endpoints.size + " reachable instrument(s): " +
+            endpoints.joinToString { "${it.host}:${it.port} (${it.transport})" }.ifBlank { "none" })
         updateMeterState(scanning = false)
         return DeviceHostResult("DEVICE_SAVED", true)
     }
@@ -703,7 +706,7 @@ private class IosDeviceHostSession(
             updateMeterState(connecting = false, connected = false, error = "DEVICE_NOT_CONNECTED")
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
-        appendMeterLog("[iOS LAN/P2P] Connected: " + reply.text.ifBlank { "OK" })
+        appendMeterLog("[iOS LAN/P2P] VERSION probe OK; host=${ep.host}; port=${ep.port}; reply=${reply.text.ifBlank { "OK" }}")
         updateMeterState(connecting = false, connected = true, installedVersion = reply.text.ifBlank { null })
         return DeviceHostResult("DEVICE_SAVED", true)
     }
@@ -827,8 +830,10 @@ private class IosDeviceHostSession(
         if (size !in 1..(512L * 1024 * 1024)) return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
         val port = if (phoneOta) selectedMeterPort else command.params["port"]?.toIntOrNull()?.takeIf { it in 1..65535 }
             ?: return DeviceHostResult("DEVICE_INVALID_DATA", false)
-        appendMeterLog("[OTA] connect phone=$phoneOta bytes=$size port=$port")
-        trace("started phone=$phoneOta bytes=$size")
+        val targetHost = host
+        val localIp = meterApps?.wifiAddress().orEmpty().ifBlank { "unknown" }
+        appendMeterLog("[OTA] run started; mode=${if (phoneOta) "phone" else "offline_gemini"}; target=$targetHost:$port; localIp=$localIp; bytes=$size; file=${file?.name ?: pickedPackageName}; chunkBytes=262144")
+        trace("started mode=${if (phoneOta) "phone" else "offline_gemini"} target=$targetHost:$port bytes=$size localIp=$localIp")
         var milestone = -1
         updateMeterState(busy = true, phase = if (phoneOta) "data" else "port_wait", progress = 0, result = "", error = "")
         val progress: (Int) -> Unit = { pct ->
@@ -883,7 +888,10 @@ private class IosDeviceHostSession(
                 val pushPhase: (String) -> Unit = { phase ->
                     scope.launch { if (state.value.meter["busy"] == JsonPrimitive(true)) updateMeterState(phase = phase) }
                 }
-                val pushLog: (String) -> Unit = { line -> scope.launch { appendMeterLog("[OTA] $line") } }
+                val pushLog: (String) -> Unit = { line ->
+                    trace(line, line.contains("failed") || line.contains("abort"))
+                    scope.launch { appendMeterLog("[OTA] $line") }
+                }
                 val outcome = if (file != null) {
                     IosMeterNetworkClient.pushMeterPackFile(host, port, file, triggerFlash = true,
                         onProgress = { sent, total -> progress((sent * 100 / total).toInt()) },
@@ -895,7 +903,8 @@ private class IosDeviceHostSession(
                         onPhase = pushPhase, onLog = pushLog)
                 }
                 if (outcome.result == IosMeterNetworkClient.IosMeterPackResult.FAILED) {
-                    trace("transfer-failed; stage=${outcome.stage}", true)
+                    trace("transfer-failed; stage=${outcome.stage}; target=$targetHost:$port", true)
+                    appendMeterLog("[OTA] run failed; stage=${outcome.stage}; target=$targetHost:$port; see preceding diagnostic lines")
                     updateMeterState(error = "DEVICE_REQUEST_FAILED")
                     return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
                 }
@@ -913,7 +922,8 @@ private class IosDeviceHostSession(
             updateMeterState(busy = false, progress = 100, result = "transferred", error = "")
             return DeviceHostResult("DEVICE_SAVED", true)
         } catch (failure: Throwable) {
-            trace("interrupted", true)
+            trace("interrupted; target=$targetHost:$port; type=${failure::class.simpleName}; message=${failure.message?.take(160).orEmpty()}", true)
+            appendMeterLog("[OTA] exception; target=$targetHost:$port; type=${failure::class.simpleName}; message=${failure.message?.take(160).orEmpty()}")
             if (failure is kotlinx.coroutines.CancellationException) throw failure
             updateMeterState(busy = false, error = "DEVICE_REQUEST_FAILED")
             return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
