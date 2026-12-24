@@ -1,0 +1,34 @@
+name: Retry iOS build when hosted runner was never acquired
+
+on:
+  workflow_run:
+    workflows: ["iOS IPA · CI prerelease"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry-unstarted:
+    # Retry only hosted-runner acquisition failures, never build/test failures.
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry only if the macOS job never started
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs_json="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs")"
+          unstarted="$(jq '[.jobs[] | select(.name == "Release iphoneos (unsigned)" and .conclusion == "cancelled" and ((.steps // []) | length == 0))] | length' <<<"$jobs_json")"
+          if [[ "$unstarted" -gt 0 ]]; then
+            echo "The iOS job was cancelled before any step ran; retrying attempt ${{ github.event.workflow_run.run_attempt }}."
+            gh run rerun "$RUN_ID" --repo "$GH_REPO"
+          else
+            echo "The iOS job started, or the failure was not runner acquisition; no automatic retry."
+          fi
