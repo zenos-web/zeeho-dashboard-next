@@ -88,10 +88,13 @@ internal object IosMeterNetworkClient {
         return text.substring(end + marker.length).take(max)
     }
 
-    suspend fun discoverMeters(): List<IosMeterEndpoint> = withContext(Dispatchers.IO) {
+    suspend fun discoverMeters(onLog: (String) -> Unit = {}): List<IosMeterEndpoint> = withContext(Dispatchers.IO) {
         val found = mutableListOf<IosMeterEndpoint>()
         for (host in CANDIDATE_HOSTS) {
-            if (probeTcpPort(host, DEFAULT_OTA_PORT, timeoutMs = 450)) {
+            val otaProbe = probeTcpPortDetailed(host, DEFAULT_OTA_PORT, timeoutMs = 700)
+            onLog("scan probe host=$host port=$DEFAULT_OTA_PORT reachable=${otaProbe.fd != null} stage=${otaProbe.stage} errno=${otaProbe.errorCode} elapsedMs=${otaProbe.elapsedMs}")
+            if (otaProbe.fd != null) {
+                close(otaProbe.fd)
                 found.add(
                     IosMeterEndpoint(
                         id = "$host:$DEFAULT_OTA_PORT",
@@ -101,8 +104,12 @@ internal object IosMeterNetworkClient {
                         transport = "wifi_lan",
                     )
                 )
-            } else if (probeTcpPort(host, DEFAULT_PXC_PORT, timeoutMs = 350)) {
-                found.add(
+            } else {
+                val pxcProbe = probeTcpPortDetailed(host, DEFAULT_PXC_PORT, timeoutMs = 500)
+                onLog("scan probe host=$host port=$DEFAULT_PXC_PORT reachable=${pxcProbe.fd != null} stage=${pxcProbe.stage} errno=${pxcProbe.errorCode} elapsedMs=${pxcProbe.elapsedMs}")
+                if (pxcProbe.fd != null) {
+                    close(pxcProbe.fd)
+                    found.add(
                     IosMeterEndpoint(
                         id = "$host:$DEFAULT_PXC_PORT",
                         name = "Zeeho Instrument ($host)",
@@ -110,9 +117,11 @@ internal object IosMeterNetworkClient {
                         port = DEFAULT_PXC_PORT,
                         transport = "wifi_lan",
                     )
-                )
+                    )
+                }
             }
         }
+        onLog("scan summary candidates=${CANDIDATE_HOSTS.joinToString(",")} found=${found.joinToString(";") { "${it.host}:${it.port}" }}")
         found
     }
 
@@ -168,15 +177,28 @@ internal object IosMeterNetworkClient {
         onPhase("port_wait")
         val connectDeadlineMs = nowMs() + PORT_WAIT_MS
         var connected: Int? = null
+        var connectAttempts = 0
+        var lastConnect: IosMeterSocketConnectResult? = null
+        onLog("tcp connect begin; host=$host; port=$port; timeoutMs=$PORT_CONNECT_TIMEOUT_MS; overallWaitMs=$PORT_WAIT_MS")
         while (connected == null) {
             ensureActive()
-            connected = openConnectedSocket(host, port, PORT_CONNECT_TIMEOUT_MS)
+            connectAttempts++
+            val attempt = openConnectedSocketDetailed(host, port, PORT_CONNECT_TIMEOUT_MS)
+            lastConnect = attempt
+            connected = attempt.fd
             if (connected == null) {
-                if (nowMs() >= connectDeadlineMs) return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "connect")
+                if (connectAttempts == 1 || connectAttempts % 5 == 0 || nowMs() >= connectDeadlineMs) {
+                    onLog("tcp connect attempt=$connectAttempts; stage=${attempt.stage}; errno=${attempt.errorCode}; elapsedMs=${attempt.elapsedMs}")
+                }
+                if (nowMs() >= connectDeadlineMs) {
+                    onLog("tcp connect failed; attempts=$connectAttempts; lastStage=${attempt.stage}; errno=${attempt.errorCode}")
+                    return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "connect")
+                }
                 delay(PORT_RETRY_MS)
             }
         }
         val socket = checkNotNull(connected)
+        onLog("tcp connected; host=$host; port=$port; attempts=$connectAttempts; connectElapsedMs=${lastConnect?.elapsedMs ?: 0}")
         try {
             onPhase("connect")
             var received = 0L
@@ -184,16 +206,21 @@ internal object IosMeterNetworkClient {
             // 大小帧：恰好 3 位时补换行（旧固件兼容）。
             val sizeText = total.toString()
             val sizeFrame = (if (sizeText.length == 3) "$sizeText\n" else sizeText).encodeToByteArray()
-            if (!writeAllInternal(socket, sizeFrame, 3_000)) {
+            val sizeWrite = writeAllDetailed(socket, sizeFrame, 3_000)
+            if (!sizeWrite.success) {
+                onLog("size write failed; frameBytes=${sizeFrame.size}; sent=${sizeWrite.sent}; errno=${sizeWrite.errorCode}; reason=${sizeWrite.reason}")
                 return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "size", received)
             }
-            onLog("size sent; bytes=$total; waitMs=$HEADER_GAP_MS")
+            onLog("size sent; bytes=$total; frameBytes=${sizeFrame.size}; waitMs=$HEADER_GAP_MS")
             delay(HEADER_GAP_MS)
 
-            if (!writeAllInternal(socket, METER_PACK_REMOTE_NAME.encodeToByteArray(), 3_000)) {
+            val filenameFrame = METER_PACK_REMOTE_NAME.encodeToByteArray()
+            val filenameWrite = writeAllDetailed(socket, filenameFrame, 3_000)
+            if (!filenameWrite.success) {
+                onLog("filename write failed; frameBytes=${filenameFrame.size}; sent=${filenameWrite.sent}; errno=${filenameWrite.errorCode}; reason=${filenameWrite.reason}")
                 return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "filename", received)
             }
-            onLog("filename sent; name=$METER_PACK_REMOTE_NAME; waitMs=$HEADER_GAP_MS")
+            onLog("filename sent; name=$METER_PACK_REMOTE_NAME; frameBytes=${filenameFrame.size}; waitMs=$HEADER_GAP_MS")
             delay(HEADER_GAP_MS)
 
             onPhase("data")
@@ -202,7 +229,10 @@ internal object IosMeterNetworkClient {
             while (offset < total) {
                 ensureActive()
                 val count = minOf(PACK_CHUNK, total - offset).toInt()
-                val chunk = read(count) ?: return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "data", received)
+                val chunk = read(count) ?: run {
+                    onLog("file read failed; chunkOffset=$offset; requestedBytes=$count; reason=unexpected_eof_or_read_error")
+                    return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "data", received)
+                }
                 val writeResult = writeAllDetailed(socket, chunk, 30_000)
                 if (!writeResult.success) {
                     onLog(
@@ -261,10 +291,13 @@ internal object IosMeterNetworkClient {
             }
             onPhase("trigger")
             onLog("trigger write begin; connection=upload")
-            if (!writeAllInternal(socket, "OTA".encodeToByteArray(), 5_000)) {
+            val triggerFrame = "OTA".encodeToByteArray()
+            val triggerWrite = writeAllDetailed(socket, triggerFrame, 5_000)
+            if (!triggerWrite.success) {
+                onLog("trigger write failed; frameBytes=${triggerFrame.size}; sent=${triggerWrite.sent}; errno=${triggerWrite.errorCode}; reason=${triggerWrite.reason}")
                 return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "trigger", received)
             }
-            onLog("→ OTA")
+            onLog("trigger sent; command=OTA; bytes=${triggerWrite.sent}")
             onPhase("wait")
             onProgress(total, total)
             val observeStartMs = nowMs()
@@ -415,11 +448,8 @@ internal object IosMeterNetworkClient {
             ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
             ((bytes[offset + 3].toInt() and 0xFF) shl 24)
 
-    private fun probeTcpPort(host: String, port: Int, timeoutMs: Int): Boolean {
-        val fd = openConnectedSocket(host, port, timeoutMs) ?: return false
-        close(fd)
-        return true
-    }
+    private fun probeTcpPortDetailed(host: String, port: Int, timeoutMs: Int): IosMeterSocketConnectResult =
+        openConnectedSocketDetailed(host, port, timeoutMs)
 
     fun openMeterApps(host: String, phone: String, delegate: IosMeterAppsDelegate, validate: () -> Unit): MeterAppConnection {
         val fd = checkNotNull(openConnectedSocket(host, HKTP_PORT, 3_000, phone))
@@ -448,61 +478,71 @@ internal object IosMeterNetworkClient {
         }
     }
 
-    private fun openConnectedSocket(host: String, port: Int, timeoutMs: Int, local: String? = null): Int? = memScoped {
-        val fd = socket(AF_INET, SOCK_STREAM, 0)
-        if (fd < 0) return null
-        val flags = fcntl(fd, F_GETFL, 0)
-        if (flags >= 0) fcntl(fd, F_SETFL, flags or O_NONBLOCK)
+    internal data class IosMeterSocketConnectResult(
+        val fd: Int?,
+        val stage: String,
+        val errorCode: Int = 0,
+        val elapsedMs: Long = 0L,
+    )
 
-        // 每个连接都禁止 SIGPIPE：仪表中断传输（断线/拒收/RST）时 send() 返回 EPIPE
-        // 并按写失败处理，而不是默认信号直接杀死进程（整包推送期间闪退）。
+    private fun openConnectedSocket(host: String, port: Int, timeoutMs: Int, local: String? = null): Int? =
+        openConnectedSocketDetailed(host, port, timeoutMs, local).fd
+
+    private fun openConnectedSocketDetailed(
+        host: String, port: Int, timeoutMs: Int, local: String? = null,
+    ): IosMeterSocketConnectResult = memScoped {
+        val started = nowMs()
+        fun failed(stage: String, error: Int = 0, fd: Int? = null): IosMeterSocketConnectResult {
+            fd?.let { close(it) }
+            return IosMeterSocketConnectResult(null, stage, error, nowMs() - started)
+        }
+        val fd = socket(AF_INET, SOCK_STREAM, 0)
+        if (fd < 0) return failed("socket", errno)
+        val flags = fcntl(fd, F_GETFL, 0)
+        if (flags < 0 || fcntl(fd, F_SETFL, flags or O_NONBLOCK) < 0) return failed("fcntl_nonblocking", errno, fd)
+
+        // 每个连接都禁止 SIGPIPE：仪表中断传输（断线/拒收/RST）时 send() 返回 EPIPE。
         val enabled = alloc<IntVar>().apply { value = 1 }
         if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, enabled.ptr, sizeOf<IntVar>().convert()) != 0) {
-            close(fd)
-            return null
+            return failed("setsockopt_nosigpipe", errno, fd)
         }
 
         val addr = alloc<sockaddr_in>()
         memset(addr.ptr, 0, sizeOf<sockaddr_in>().convert())
         addr.sin_family = AF_INET.convert()
         if (local != null) {
-            addr.sin_addr.s_addr = checkNotNull(parseIpv4NetworkOrder(local))
+            val localIp = parseIpv4NetworkOrder(local) ?: return failed("invalid_local_ip", 0, fd)
+            addr.sin_addr.s_addr = localIp
             if (bind(fd, addr.ptr.reinterpret(), sizeOf<sockaddr_in>().convert()) != 0) {
-                close(fd)
-                return null
+                return failed("bind", errno, fd)
             }
         }
+        val ipv4 = parseIpv4NetworkOrder(host) ?: return failed("invalid_remote_ip", 0, fd)
         addr.sin_port = htons(port.toUShort())
-        val ipv4 = parseIpv4NetworkOrder(host)
-        if (ipv4 == null) {
-            close(fd)
-            return null
-        }
         addr.sin_addr.s_addr = ipv4
 
         val rc = connect(fd, addr.ptr.reinterpret(), sizeOf<sockaddr_in>().convert())
-        if (rc == 0) return fd
-        if (errno != EINPROGRESS) {
-            close(fd)
-            return null
-        }
+        if (rc == 0) return IosMeterSocketConnectResult(fd, "connected", 0, nowMs() - started)
+        val connectError = errno
+        if (connectError != EINPROGRESS) return failed("connect", connectError, fd)
 
         val pfd = alloc<pollfd>()
         pfd.fd = fd
         pfd.events = POLLOUT.convert()
         val ready = poll(pfd.ptr, 1u, timeoutMs)
-        if (ready <= 0) {
-            close(fd)
-            return null
+        if (ready == 0) return failed("connect_timeout", ETIMEDOUT, fd)
+        if (ready < 0) {
+            val pollError = errno
+            return failed("connect_poll", pollError, fd)
         }
         val soErr = alloc<IntVar>()
         val errLen = alloc<socklen_tVar>()
         errLen.value = sizeOf<IntVar>().convert()
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, soErr.ptr, errLen.ptr) != 0 || soErr.value != 0) {
-            close(fd)
-            return null
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, soErr.ptr, errLen.ptr) != 0) {
+            return failed("getsockopt_so_error", errno, fd)
         }
-        fd
+        if (soErr.value != 0) return failed("connect_so_error", soErr.value, fd)
+        IosMeterSocketConnectResult(fd, "connected", 0, nowMs() - started)
     }
 
     private data class SocketWriteResult(
