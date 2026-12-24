@@ -30,12 +30,12 @@ concurrency:
 jobs:
   build-ios:
     name: Release iphoneos (unsigned)
-    # Apple Silicon macOS-15 runner has the Xcode 26.2 image used below.
-    runs-on: macos-15
+    # Match the known-good CarWithin workflow: macos-latest currently resolves
+    # to the macOS 26 ARM64 image, which has successfully built unsigned IPAs.
+    # Use the image's default Xcode rather than pinning an older image path.
+    runs-on: macos-latest
     timeout-minutes: 90
     env:
-      # Compose UIKit native code references iOS 26 SDK symbols.
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       RELEASE_CHANNEL: ${{ inputs.publish_release && 'release' || 'prerelease' }}
       # Kotlin/Native arm64 linking can exceed the shared 3 GiB Gradle heap.
       GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -Dkotlin.daemon.jvmargs=-Xmx6g
