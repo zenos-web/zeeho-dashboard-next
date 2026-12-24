@@ -1,6 +1,16 @@
 name: iOS IPA · CI prerelease
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ios-shell/**'
+      - 'app-shell/**'
+      - 'native-shared/**'
+      - 'tools/ci-build-ios.sh'
+      - 'tools/ci-preflight-ios.sh'
+      - 'tools/ios-app-icons.py'
+      - '.github/workflows/build-ios.yml'
   push:
     # Feature-branch and docs-only pushes must not burn a 40-minute iOS runner;
     # the list also covers the Kotlin sources and scripts this job builds.
@@ -30,12 +40,12 @@ concurrency:
 jobs:
   build-ios:
     name: Release iphoneos (unsigned)
-    # Apple Silicon macOS-15 runner has the Xcode 26.2 image used below.
-    runs-on: macos-15
+    # Use the macOS 26 Intel pool as a capacity-diverse fallback: macos-15 and
+    # macos-latest both use the standard ARM64 pool used by the failing runs.
+    # Xcode can still cross-compile the iOS arm64 device target from an Intel host.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     env:
-      # Compose UIKit native code references iOS 26 SDK symbols.
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       RELEASE_CHANNEL: ${{ inputs.publish_release && 'release' || 'prerelease' }}
       # Kotlin/Native arm64 linking can exceed the shared 3 GiB Gradle heap.
       GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -Dkotlin.daemon.jvmargs=-Xmx6g
