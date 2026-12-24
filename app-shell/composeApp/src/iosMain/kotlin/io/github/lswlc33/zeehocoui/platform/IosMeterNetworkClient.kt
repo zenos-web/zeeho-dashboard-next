@@ -203,7 +203,12 @@ internal object IosMeterNetworkClient {
                 ensureActive()
                 val count = minOf(PACK_CHUNK, total - offset).toInt()
                 val chunk = read(count) ?: return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "data", received)
-                if (!writeAllInternal(socket, chunk, 30_000)) {
+                val writeResult = writeAllDetailed(socket, chunk, 30_000)
+                if (!writeResult.success) {
+                    onLog(
+                        "data write failed; chunkOffset=$offset; chunkBytes=$count; " +
+                            "chunkSent=${writeResult.sent}; errno=${writeResult.errorCode}; reason=${writeResult.reason}"
+                    )
                     return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "data", received)
                 }
                 offset += count
@@ -500,20 +505,62 @@ internal object IosMeterNetworkClient {
         fd
     }
 
-    private fun writeAll(fd: Int, bytes: ByteArray, timeoutMs: Int): Boolean = memScoped {
+    private data class SocketWriteResult(
+        val success: Boolean,
+        val sent: Int,
+        val errorCode: Int = 0,
+        val reason: String = "",
+    )
+
+    private fun writeAll(fd: Int, bytes: ByteArray, timeoutMs: Int): Boolean =
+        writeAllDetailed(fd, bytes, timeoutMs).success
+
+    /**
+     * Write to a non-blocking socket until all bytes are accepted or one overall deadline expires.
+     * POLLOUT is only a readiness hint: send() may still return EAGAIN, so retry after polling.
+     */
+    private fun writeAllDetailed(fd: Int, bytes: ByteArray, timeoutMs: Int): SocketWriteResult = memScoped {
         var sent = 0
+        val deadlineMs = nowMs() + timeoutMs.coerceAtLeast(1)
         bytes.usePinned { pinned ->
             while (sent < bytes.size) {
+                val remainingMs = (deadlineMs - nowMs()).coerceAtLeast(0L)
+                if (remainingMs <= 0L) {
+                    return SocketWriteResult(false, sent, ETIMEDOUT, "write_timeout")
+                }
+
                 val pfd = alloc<pollfd>()
                 pfd.fd = fd
                 pfd.events = POLLOUT.convert()
-                if (poll(pfd.ptr, 1u, timeoutMs) <= 0) return false
+                val ready = poll(pfd.ptr, 1u, remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                if (ready == 0) {
+                    return SocketWriteResult(false, sent, ETIMEDOUT, "poll_timeout")
+                }
+                if (ready < 0) {
+                    val pollError = errno
+                    if (pollError == EINTR) continue
+                    return SocketWriteResult(false, sent, pollError, "poll_error")
+                }
+
                 val n = send(fd, pinned.addressOf(sent), (bytes.size - sent).convert(), 0)
-                if (n <= 0) return false
-                sent += n.toInt()
+                if (n > 0L) {
+                    sent += n.toInt()
+                    continue
+                }
+                if (n == 0L) {
+                    return SocketWriteResult(false, sent, 0, "send_closed")
+                }
+
+                val sendError = errno
+                if (sendError == EINTR || sendError == EAGAIN || sendError == EWOULDBLOCK) {
+                    // The socket can become non-writable between poll() and send(). Retry
+                    // within the same overall deadline instead of failing the whole transfer.
+                    continue
+                }
+                return SocketWriteResult(false, sent, sendError, "send_error")
             }
         }
-        true
+        SocketWriteResult(true, sent)
     }
 
     private fun readAvailable(fd: Int, timeoutMs: Int, maxBytes: Int): ByteArray = memScoped {
