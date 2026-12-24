@@ -816,23 +816,21 @@ private class IosDeviceHostSession(
         val run = IosAppPlatform().randomId()
         fun trace(detail: String, failed: Boolean = false) =
             IosAppLog.event("meter-pack-push", "仪表固件推送", "run=$run $detail", failed)
-        val payload = try {
+        // 仅手机 OTA 需要整包驻留内存（MD5/版本/分帧）；离线整包按 MeterPackPusher 协议从文件流式读取。
+        val payload = if (phoneOta) try {
             if (file != null) withContext(Dispatchers.Default) { iosReadBounded(NSURL.fileURLWithPath(file.path), 512 * 1024 * 1024) }
-            else stored?.copyOf() ?: return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
-        } catch (_: Exception) {
-            return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
-        }
-        val size = payload.size.toLong()
-        if (size !in 1..(512L * 1024 * 1024)) {
-            payload.fill(0)
-            return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
-        }
+            else stored?.copyOf()
+        } catch (_: Exception) { null } else null
+        if (phoneOta && payload == null) return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
+        val size = payload?.size?.toLong() ?: file?.bytes ?: stored?.size?.toLong()
+            ?: return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
+        if (size !in 1..(512L * 1024 * 1024)) return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
         val port = if (phoneOta) selectedMeterPort else command.params["port"]?.toIntOrNull()?.takeIf { it in 1..65535 }
             ?: return DeviceHostResult("DEVICE_INVALID_DATA", false)
         appendMeterLog("[OTA] connect phone=$phoneOta bytes=$size port=$port")
         trace("started phone=$phoneOta bytes=$size")
         var milestone = -1
-        updateMeterState(busy = true, phase = "data", progress = 0, result = "", error = "")
+        updateMeterState(busy = true, phase = if (phoneOta) "data" else "port_wait", progress = 0, result = "", error = "")
         val progress: (Int) -> Unit = { pct ->
             val step = pct / 25
             if (step > milestone) {
@@ -845,12 +843,13 @@ private class IosDeviceHostSession(
         var fd: Int? = null
         try {
             if (phoneOta) {
-                val version = meterOtaVersion(payload)
+                val bytes = payload ?: return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
+                val version = meterOtaVersion(bytes)
                 if (version == null) {
                     trace("package-invalid", true)
                     return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
                 }
-                val md5 = meterOtaMd5(payload)
+                val md5 = meterOtaMd5(bytes)
                 val model = meterModel()
                 fd = IosMeterNetworkClient.openConnectedSocketInternal(host, selectedMeterPort, 5_000)
                     ?: return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
@@ -868,11 +867,11 @@ private class IosDeviceHostSession(
                 if (!meterOtaSendFrame(fd, 1, 0x10000002, ByteArray(0), 15_000)) return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
                 meterOtaAccept(fd, 0x80000002.toInt(), 15_000) ?: return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
                 var offset = 0
-                while (offset < payload.size) {
-                    val end = minOf(offset + 4096, payload.size)
-                    if (!meterOtaSendFrame(fd, 0, 0x10000005, payload.copyOfRange(offset, end), 15_000)) return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
+                while (offset < bytes.size) {
+                    val end = minOf(offset + 4096, bytes.size)
+                    if (!meterOtaSendFrame(fd, 0, 0x10000005, bytes.copyOfRange(offset, end), 15_000)) return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
                     offset = end
-                    progress(offset * 100 / payload.size)
+                    progress(offset * 100 / bytes.size)
                     if (offset % (256 * 1024) == 0 && !repository.featureIdentityCurrent(identity)) return DeviceHostResult("STALE_RESULT", false)
                 }
                 if (!meterOtaSendFrame(fd, 1, 0x10000003, ByteArray(0), 15_000)) return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
@@ -880,14 +879,35 @@ private class IosDeviceHostSession(
                 meterOtaAccept(fd, 0x80000004.toInt(), 60_000) ?: return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
                 if (!meterOtaSendFrame(fd, 2, 0x80000004.toInt(), ByteArray(0), 5_000)) return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
             } else {
-                val header = "START OTA " + size
-                val reply = if (file != null) IosMeterNetworkClient.sendFirmware(host, port, header, file, progress)
-                else IosMeterNetworkClient.sendBinary(host, port, header, payload, onProgress = progress)
-                if (!reply.ok) {
-                    trace("transfer-failed", true)
-                    updateMeterState(error = "DEVICE_NOT_CONNECTED")
-                    return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
+                // 离线整包：对齐 Android MeterPackPusher 的线协议（大小帧 → 1s → GEMINI_PACK.BIN → 1s → 包体 → 排空 → OTA 触发）。
+                val pushPhase: (String) -> Unit = { phase ->
+                    scope.launch { if (state.value.meter["busy"] == JsonPrimitive(true)) updateMeterState(phase = phase) }
                 }
+                val pushLog: (String) -> Unit = { line -> scope.launch { appendMeterLog("[OTA] $line") } }
+                val outcome = if (file != null) {
+                    IosMeterNetworkClient.pushMeterPackFile(host, port, file, triggerFlash = true,
+                        onProgress = { sent, total -> progress((sent * 100 / total).toInt()) },
+                        onPhase = pushPhase, onLog = pushLog)
+                } else {
+                    val storedBytes = stored ?: return DeviceHostResult("DEVICE_PACKAGE_INVALID", false)
+                    IosMeterNetworkClient.pushMeterPackBytes(host, port, storedBytes, triggerFlash = true,
+                        onProgress = { sent, total -> progress((sent * 100 / total).toInt()) },
+                        onPhase = pushPhase, onLog = pushLog)
+                }
+                if (outcome.result == IosMeterNetworkClient.IosMeterPackResult.FAILED) {
+                    trace("transfer-failed; stage=${outcome.stage}", true)
+                    updateMeterState(error = "DEVICE_REQUEST_FAILED")
+                    return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
+                }
+                val mapped = when (outcome.result) {
+                    IosMeterNetworkClient.IosMeterPackResult.FLASH_NO_REPLY -> "flash_no_reply"
+                    IosMeterNetworkClient.IosMeterPackResult.FLASH_DISCONNECTED -> "flash_disconnected"
+                    IosMeterNetworkClient.IosMeterPackResult.FLASH_REPLY -> "flash_reply"
+                    else -> "transferred"
+                }
+                trace("transferred; result=$mapped")
+                updateMeterState(busy = false, progress = 100, result = mapped, error = "")
+                return DeviceHostResult("DEVICE_SAVED", true)
             }
             trace("transferred")
             updateMeterState(busy = false, progress = 100, result = "transferred", error = "")
@@ -899,7 +919,7 @@ private class IosDeviceHostSession(
             return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
         } finally {
             fd?.let { IosMeterNetworkClient.closeInternal(it) }
-            payload.fill(0)
+            payload?.fill(0)
             updateMeterState(busy = false, phase = "")
         }
     }
