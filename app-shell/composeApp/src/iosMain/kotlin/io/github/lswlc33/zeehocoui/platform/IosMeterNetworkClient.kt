@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import platform.Foundation.*
 import platform.posix.*
 
@@ -34,6 +35,19 @@ internal object IosMeterNetworkClient {
     const val DEFAULT_OTA_PORT = 10950
     const val DEFAULT_PXC_PORT = 10930
     private val CANDIDATE_HOSTS = listOf("192.168.0.1", "192.168.49.1", "192.168.1.1")
+
+    /** 与 Android MeterPackPusher 对齐的离线整包线协议常量（TCP 10086）。 */
+    private const val HEADER_GAP_MS = 1000L
+    private const val DRAIN_MIN_MS = 3000L
+    private const val DRAIN_QUIET_MS = 2000L
+    private const val DRAIN_MAX_MS = 25000L
+    private const val DRAIN_POLL_MS = 50
+    private const val OBSERVE_WAIT_MS = 2000L
+    private const val PORT_WAIT_MS = 30000L
+    private const val PORT_RETRY_MS = 500L
+    private const val PORT_CONNECT_TIMEOUT_MS = 8000
+    private const val PACK_CHUNK = 256L * 1024
+    internal const val METER_PACK_REMOTE_NAME = "GEMINI_PACK.BIN"
 
     internal fun openConnectedSocketInternal(host: String, port: Int, timeoutMs: Int): Int? =
         openConnectedSocket(host, port, timeoutMs)
@@ -133,18 +147,191 @@ internal object IosMeterNetworkClient {
         data.copyOfRange(offset.toInt(), offset.toInt() + count)
     }
 
-    suspend fun sendFirmware(
-        host: String, port: Int, headerLine: String, file: FirmwareFile, onProgress: (Int) -> Unit,
-    ): IosMeterTcpReply = withContext(Dispatchers.IO) {
-        val stream = fopen(file.path, "rb") ?: return@withContext IosMeterTcpReply(false, error = "FILE_READ_FAILED")
-        try {
-            sendBinaryChunks(host, port, headerLine, file.bytes, 15_000, onProgress) { _, count ->
-                val bytes = ByteArray(count)
-                val read = bytes.usePinned { fread(it.addressOf(0), 1uL, count.convert(), stream) }
-                bytes.takeIf { read == count.toULong() }
+    internal enum class IosMeterPackResult { FAILED, PACK_SENT, FLASH_NO_REPLY, FLASH_DISCONNECTED, FLASH_REPLY }
+
+    internal class IosMeterPackOutcome(val result: IosMeterPackResult, val stage: String, val received: Long = 0L)
+
+    /**
+     * 离线整包推送（对应 Android MeterPackPusher / 参考实现 _KeyOtaSocketSession）：
+     * 大小帧 → 1s → GEMINI_PACK.BIN → 1s → 包体 → 排空落盘 → 「OTA」触发。
+     * 与旧实现不同：不再发送 "START OTA <size>" 文本行（仪表会把其当作大小帧解析失败并断开连接）。
+     * iOS 不补发触发指令，与文档「手机 OTA 与 iOS 维持原协议」一致。
+     */
+    private suspend fun pushMeterPack(
+        host: String, port: Int, total: Long, triggerFlash: Boolean,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        onPhase: (String) -> Unit = { },
+        onLog: (String) -> Unit = { },
+        read: (Int) -> ByteArray?,
+    ): IosMeterPackOutcome = withContext(Dispatchers.IO) {
+        if (port !in 1..65535 || total <= 0L) return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "verify")
+        onPhase("port_wait")
+        val connectDeadlineMs = nowMs() + PORT_WAIT_MS
+        var connected: Int? = null
+        while (connected == null) {
+            ensureActive()
+            connected = openConnectedSocket(host, port, PORT_CONNECT_TIMEOUT_MS)
+            if (connected == null) {
+                if (nowMs() >= connectDeadlineMs) return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "connect")
+                delay(PORT_RETRY_MS)
             }
-        } finally { fclose(stream) }
+        }
+        val socket = checkNotNull(connected)
+        try {
+            onPhase("connect")
+            var received = 0L
+
+            // 大小帧：恰好 3 位时补换行（旧固件兼容）。
+            val sizeText = total.toString()
+            val sizeFrame = (if (sizeText.length == 3) "$sizeText\n" else sizeText).encodeToByteArray()
+            if (!writeAllInternal(socket, sizeFrame, 3_000)) {
+                return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "size", received)
+            }
+            onLog("size sent; bytes=$total; waitMs=$HEADER_GAP_MS")
+            delay(HEADER_GAP_MS)
+
+            if (!writeAllInternal(socket, METER_PACK_REMOTE_NAME.encodeToByteArray(), 3_000)) {
+                return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "filename", received)
+            }
+            onLog("filename sent; name=$METER_PACK_REMOTE_NAME; waitMs=$HEADER_GAP_MS")
+            delay(HEADER_GAP_MS)
+
+            onPhase("data")
+            var offset = 0L
+            var percent = -1
+            while (offset < total) {
+                ensureActive()
+                val count = minOf(PACK_CHUNK, total - offset).toInt()
+                val chunk = read(count) ?: return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "data", received)
+                if (!writeAllInternal(socket, chunk, 30_000)) {
+                    return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "data", received)
+                }
+                offset += count
+                // 非阻塞排读：跟进仪表 ACK 并尽早发现断线（对齐 Android Receiver）。
+                while (true) {
+                    val n = probeReceive(socket, 0)
+                    if (n == -1) break
+                    if (n == -2) return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "data", received)
+                    received += n.toLong()
+                }
+                val next = (offset * 100 / total).toInt()
+                if (next != percent) {
+                    percent = next
+                    if (offset < total || !triggerFlash) onProgress(offset, total)
+                }
+            }
+            onLog("body done; sent=$offset; expected=$total")
+
+            // 排空落盘：至少 3 秒，且连续 2 秒无回包；超过 25 秒仍有回包则不发送 OTA。
+            onPhase("drain")
+            val drainStartMs = nowMs()
+            var lastReceiveMs = 0L
+            val drainBase = received
+            while (true) {
+                ensureActive()
+                val n = probeReceive(socket, DRAIN_POLL_MS)
+                if (n == -2) {
+                    onLog("drain abort; reason=disconnected; received=" + (received - drainBase))
+                    return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "drain", received)
+                }
+                if (n > 0) {
+                    received += n.toLong()
+                    lastReceiveMs = nowMs()
+                }
+                val elapsedMs = nowMs() - drainStartMs
+                val quietMs = if (lastReceiveMs == 0L) elapsedMs else nowMs() - lastReceiveMs
+                if (elapsedMs >= DRAIN_MAX_MS) {
+                    onLog("drain abort; reason=quiet_timeout; waitedMs=$elapsedMs; received=" + (received - drainBase))
+                    return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "drain", received)
+                }
+                if (elapsedMs >= DRAIN_MIN_MS && quietMs >= DRAIN_QUIET_MS) {
+                    onLog("drain complete; received=" + (received - drainBase) + "; waitedMs=$elapsedMs")
+                    break
+                }
+            }
+
+            if (!triggerFlash) {
+                onLog("done (no flash trigger)")
+                return@withContext IosMeterPackOutcome(IosMeterPackResult.PACK_SENT, "wait", received)
+            }
+            onPhase("trigger")
+            onLog("trigger write begin; connection=upload")
+            if (!writeAllInternal(socket, "OTA".encodeToByteArray(), 5_000)) {
+                return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "trigger", received)
+            }
+            onLog("→ OTA")
+            onPhase("wait")
+            onProgress(total, total)
+            val observeStartMs = nowMs()
+            val observeBase = received
+            var broken = false
+            while (nowMs() - observeStartMs < OBSERVE_WAIT_MS) {
+                ensureActive()
+                val n = probeReceive(socket, 200)
+                if (n == -2) {
+                    broken = true
+                    break
+                }
+                if (n > 0) received += n.toLong()
+            }
+            val after = received - observeBase
+            val result = when {
+                after > 0L -> IosMeterPackResult.FLASH_REPLY
+                broken -> IosMeterPackResult.FLASH_DISCONNECTED
+                else -> IosMeterPackResult.FLASH_NO_REPLY
+            }
+            onLog(if (after > 0L) "flash reply; received=$after" else if (broken) "closed by meter" else "observation ended; received=0")
+            IosMeterPackOutcome(result, "wait", received)
+        } finally {
+            closeInternal(socket)
+        }
     }
+
+    /** 从已验证的固件文件流式推送，不把整包读进内存。 */
+    internal suspend fun pushMeterPackFile(
+        host: String, port: Int, file: FirmwareFile, triggerFlash: Boolean,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        onPhase: (String) -> Unit = { },
+        onLog: (String) -> Unit = { },
+    ): IosMeterPackOutcome = withContext(Dispatchers.IO) {
+        val stream = fopen(file.path, "rb")
+            ?: return@withContext IosMeterPackOutcome(IosMeterPackResult.FAILED, "open")
+        try {
+            pushMeterPack(host, port, file.bytes, triggerFlash, onProgress, onPhase, onLog) { count ->
+                val bytes = ByteArray(count)
+                val read = bytes.usePinned { pinned -> fread(pinned.addressOf(0), 1uL, count.convert(), stream) }
+                if (read == count.toULong()) bytes else null
+            }
+        } finally {
+            fclose(stream)
+        }
+    }
+
+    /** 推送内存中的整包字节（本地导入的包）。 */
+    internal suspend fun pushMeterPackBytes(
+        host: String, port: Int, data: ByteArray, triggerFlash: Boolean,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        onPhase: (String) -> Unit = { },
+        onLog: (String) -> Unit = { },
+    ): IosMeterPackOutcome = withContext(Dispatchers.IO) {
+        var offset = 0
+        pushMeterPack(host, port, data.size.toLong(), triggerFlash, onProgress, onPhase, onLog) { count ->
+            if (offset + count > data.size) null else data.copyOfRange(offset, offset + count).also { offset += count }
+        }
+    }
+
+    /** 限时探测仪表回包：-1 无数据（超时），-2 对端关闭或读错误，>0 读到的字节数（内容丢弃，仅计数）。 */
+    private fun probeReceive(fd: Int, timeoutMs: Int): Int = memScoped {
+        val pfd = alloc<pollfd>()
+        pfd.fd = fd
+        pfd.events = POLLIN.convert()
+        if (poll(pfd.ptr, 1u, timeoutMs) <= 0) return -1
+        val buf = ByteArray(8192)
+        val n = buf.usePinned { pinned -> recv(fd, pinned.addressOf(0), 8192.convert(), 0) }
+        if (n <= 0L) -2 else n.toInt()
+    }
+
+    private fun nowMs(): Long = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
 
     private suspend fun sendBinaryChunks(
         host: String, port: Int, headerLine: String?, total: Long, timeoutMs: Int,
@@ -262,14 +449,20 @@ internal object IosMeterNetworkClient {
         val flags = fcntl(fd, F_GETFL, 0)
         if (flags >= 0) fcntl(fd, F_SETFL, flags or O_NONBLOCK)
 
+        // 每个连接都禁止 SIGPIPE：仪表中断传输（断线/拒收/RST）时 send() 返回 EPIPE
+        // 并按写失败处理，而不是默认信号直接杀死进程（整包推送期间闪退）。
+        val enabled = alloc<IntVar>().apply { value = 1 }
+        if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, enabled.ptr, sizeOf<IntVar>().convert()) != 0) {
+            close(fd)
+            return null
+        }
+
         val addr = alloc<sockaddr_in>()
         memset(addr.ptr, 0, sizeOf<sockaddr_in>().convert())
         addr.sin_family = AF_INET.convert()
         if (local != null) {
             addr.sin_addr.s_addr = checkNotNull(parseIpv4NetworkOrder(local))
-            val enabled = alloc<IntVar>().apply { value = 1 }
-            if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, enabled.ptr, sizeOf<IntVar>().convert()) != 0 ||
-                bind(fd, addr.ptr.reinterpret(), sizeOf<sockaddr_in>().convert()) != 0) {
+            if (bind(fd, addr.ptr.reinterpret(), sizeOf<sockaddr_in>().convert()) != 0) {
                 close(fd)
                 return null
             }
