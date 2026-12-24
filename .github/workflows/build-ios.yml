@@ -30,10 +30,10 @@ concurrency:
 jobs:
   build-ios:
     name: Release iphoneos (unsigned)
-    # Match the known-good CarWithin workflow: macos-latest currently resolves
-    # to the macOS 26 ARM64 image, which has successfully built unsigned IPAs.
-    # Use the image's default Xcode rather than pinning an older image path.
-    runs-on: macos-latest
+    # Use the macOS 26 Intel pool as a capacity-diverse fallback: macos-15 and
+    # macos-latest both use the standard ARM64 pool used by the failing runs.
+    # Xcode can still cross-compile the iOS arm64 device target from an Intel host.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     env:
       RELEASE_CHANNEL: ${{ inputs.publish_release && 'release' || 'prerelease' }}
