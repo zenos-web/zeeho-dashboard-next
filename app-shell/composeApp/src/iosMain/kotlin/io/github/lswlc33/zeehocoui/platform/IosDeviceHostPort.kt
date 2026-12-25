@@ -226,6 +226,7 @@ private class IosDeviceHostSession(
             DeviceHostAction.MeterPickAudio -> handleMeterPickAudio()
             DeviceHostAction.MeterAudio -> handleMeterSendAudio(command.params["slot"].orEmpty())
             DeviceHostAction.MeterCopyLog -> handleMeterCopyLog()
+            // Keep this iOS-only connect-only diagnostic explicit in the exhaustive action dispatch.
             DeviceHostAction.MeterPortDiagnostic -> handleMeterPortDiagnostic()
         }
     }
