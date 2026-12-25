@@ -36,7 +36,7 @@ public enum class DeviceHostAction {
     GaugeConnect, GaugeDisconnect, GaugeFormula, GaugeMaxPower, GaugeBoostStyle, GaugeBoostThreshold, GaugeGps, GaugeMaxInputPower,
     InductiveRefresh, InductivePair,
     MeterDetect, MeterPickPackage, MeterScan, MeterStop, MeterConnect, MeterFlash, MeterPhoneOta,
-    MeterBluetoothPeers, MeterBluetoothPush,
+    MeterBluetoothPeers, MeterBluetoothPush, MeterPortDiagnostic,
     MeterActualSpeed, MeterCardCount, MeterOpacity, MeterKey, MeterPickAudio, MeterAudio, MeterCopyLog,
 }
 
