@@ -52,6 +52,23 @@ internal object IosMeterNetworkClient {
     internal fun openConnectedSocketInternal(host: String, port: Int, timeoutMs: Int): Int? =
         openConnectedSocket(host, port, timeoutMs)
 
+    /** TCP connect-only diagnostics. No application payload is ever sent. */
+    internal suspend fun diagnosePorts(onResult: (String) -> Unit) = withContext(Dispatchers.IO) {
+        val hosts = listOf("192.168.0.1", "192.168.49.1", "192.168.1.1")
+        val ports = listOf(10086, 10950)
+        onResult("[OTA诊断] 开始 TCP connect-only 探测；不会发送任何数据。")
+        for (host in hosts) {
+            for (port in ports) {
+                ensureActive()
+                val result = openConnectedSocketDetailed(host, port, 1800)
+                result.fd?.let { close(it) }
+                val status = if (result.fd != null) "OPEN" else "FAILED"
+                onResult("[OTA诊断] host=$host port=$port result=$status stage=${result.stage} errno=${result.errorCode} elapsedMs=${result.elapsedMs}")
+            }
+        }
+        onResult("[OTA诊断] 探测结束。10950 可连接仅代表 TCP 服务可达，不代表支持 GEMINI 离线整包协议。")
+    }
+
     internal fun writeAllInternal(fd: Int, bytes: ByteArray, timeoutMs: Int): Boolean =
         writeAll(fd, bytes, timeoutMs)
 
