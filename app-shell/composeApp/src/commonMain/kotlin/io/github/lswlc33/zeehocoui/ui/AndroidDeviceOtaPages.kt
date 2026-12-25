@@ -758,6 +758,11 @@ internal fun AndroidDeviceOtaPushPage(
                         style = COUITheme.textStyles.bodyS, color = COUITheme.colorScheme.labelSecondary) },
                     onClick = { logsExpanded = !logsExpanded }) }
                 if (logsExpanded) {
+                    if (meter["iosHost"] == JsonPrimitive(true)) item {
+                        BasicComponent(title = "诊断仪表 OTA 端口（仅 TCP 连接）",
+                            summary = "探测 3 个候选 IP 的 10086 / 10950；不发送数据、不刷写",
+                            onClick = { feedback.host(DeviceHostAction.MeterPortDiagnostic, emptyMap()) })
+                    }
                     item { BasicComponent(title = stringResource(Res.string.device_parity_cmota_copy),
                         onClick = { feedback.host(DeviceHostAction.MeterCopyLog, emptyMap()) }) }
                     item {
