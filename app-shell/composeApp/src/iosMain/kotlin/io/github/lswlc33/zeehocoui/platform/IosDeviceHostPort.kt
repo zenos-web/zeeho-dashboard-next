@@ -226,6 +226,7 @@ private class IosDeviceHostSession(
             DeviceHostAction.MeterPickAudio -> handleMeterPickAudio()
             DeviceHostAction.MeterAudio -> handleMeterSendAudio(command.params["slot"].orEmpty())
             DeviceHostAction.MeterCopyLog -> handleMeterCopyLog()
+            DeviceHostAction.MeterPortDiagnostic -> handleMeterPortDiagnostic()
         }
     }
 
@@ -641,6 +642,7 @@ private class IosDeviceHostSession(
         mutable.update { snap ->
             val cur = snap.meter.toMutableMap()
             cur["revision"] = JsonPrimitive(meterRevision.toString())
+            cur["iosHost"] = JsonPrimitive(true)
             scanning?.let { cur["scanning"] = JsonPrimitive(it) }
             connected?.let { cur["connected"] = JsonPrimitive(it) }
             connecting?.let { cur["connecting"] = JsonPrimitive(it) }
@@ -1048,6 +1050,16 @@ private class IosDeviceHostSession(
         }
         appendMeterLog("[iOS LAN/P2P] Audio queued to slot " + slot)
         return DeviceHostResult("DEVICE_AUDIO_QUEUED", true)
+    }
+
+    private suspend fun handleMeterPortDiagnostic(): DeviceHostResult {
+        appendMeterLog("[OTA诊断] 手机 Wi-Fi IP=${meterApps?.wifiAddress().orEmpty().ifBlank { "unknown" }}")
+        IosMeterNetworkClient.diagnosePorts { line ->
+            appendMeterLog(line)
+            updateMeterState()
+        }
+        updateMeterState()
+        return DeviceHostResult("DEVICE_SAVED", true)
     }
 
     private fun handleMeterCopyLog(): DeviceHostResult {
